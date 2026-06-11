@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# OS
+.DS_Store
+
+# Cached roll-call data (re-fetched from api.sejm.gov.pl) and run outputs
+data/*
+!data/.gitkeep
+results/*
+!results/.gitkeep
+
+# Editor
+.vscode/
+.idea/

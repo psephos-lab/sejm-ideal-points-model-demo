@@ -1,0 +1,11 @@
+# Sejm ideal-points model — demo dependencies.
+# The sampler is pure NumPy/SciPy; no jax / numpyro needed.
+# Lower bounds reflect the versions this snapshot was tested against
+# (2026-06-11). ArviZ 1.x is required for the az.convert_to_datatree API.
+
+numpy>=2.0
+scipy>=1.13
+pandas>=2.2
+arviz>=1.0
+matplotlib>=3.8
+requests>=2.31
