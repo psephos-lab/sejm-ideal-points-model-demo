@@ -53,6 +53,66 @@ def _truncated_normal(mean: np.ndarray, y: np.ndarray, rng: np.random.Generator,
     return mean + ndtri(p)
 
 
+def update_ideal_points(ystar, beta, alpha, maskf, anchor_idx, rng):
+    """
+    Full conditional for the ideal points x_i: a 1-D Gaussian regression of
+    r = y* + alpha on beta. The N(0,1) prior adds +1 to each precision. The anchor
+    MP is drawn from the positive-truncated conditional, fixing the reflection.
+    """
+    r = ystar + alpha[None, :]                 # (n, m)
+    prec_x = 1.0 + maskf @ (beta ** 2)         # (n,)  = 1 + sum_j beta_j^2  (prior + data)
+    rhs_x = (maskf * r) @ beta                 # (n,)  = sum_j beta_j r_ij
+    mean_x = rhs_x / prec_x
+    sd_x = 1.0 / np.sqrt(prec_x)
+    x = mean_x + sd_x * rng.standard_normal(prec_x.shape[0])
+    x[anchor_idx] = _trunc_pos(mean_x[anchor_idx], sd_x[anchor_idx], rng)   # keep anchor > 0
+    return x
+
+
+def update_vote_params(x, ystar, maskf, pb, pa, rng):
+    """
+    Full conditional for the vote params (beta_j, alpha_j): a bivariate Gaussian
+    regression of y* on (x, -1), all votes at once. pb, pa are the prior precisions
+    1/sigma_beta^2 and 1/sigma_alpha^2. Sampled via the 2x2 covariance Cholesky.
+    """
+    Sxx = (x ** 2) @ maskf            # sum_i x_i^2   (observed)
+    Sx = x @ maskf                    # sum_i x_i
+    Sn = maskf.sum(axis=0)            # observed count per vote
+    Sxy = x @ (maskf * ystar)         # sum_i x_i y*_ij
+    Sy = (maskf * ystar).sum(axis=0)  # sum_i y*_ij
+
+    a11, a12, a22 = Sxx + pb, -Sx, Sn + pa            # precision A = [[a11,a12],[a12,a22]]
+    det = a11 * a22 - a12 * a12
+    c11, c12, c22 = a22 / det, -a12 / det, a11 / det  # covariance A^{-1}
+    mean_b = c11 * Sxy + c12 * (-Sy)
+    mean_a = c12 * Sxy + c22 * (-Sy)
+    L11 = np.sqrt(c11)                                # 2x2 Cholesky of covariance
+    L21 = c12 / L11
+    L22 = np.sqrt(np.maximum(c22 - L21 ** 2, 1e-12))
+    m = Sn.shape[0]
+    z1, z2 = rng.standard_normal(m), rng.standard_normal(m)
+    beta = mean_b + L11 * z1
+    alpha = mean_a + L21 * z1 + L22 * z2
+    return beta, alpha
+
+
+def standardize_scale(x, beta, alpha, anchor_idx):
+    """
+    Parameter expansion: pin x to mean 0 / SD 1, absorbing the shift and scale into
+    (beta, alpha) so that eta = beta*x - alpha is unchanged (Liu-Wu PX-DA). Kills the
+    weakly-identified scale/location random walk; chains agree on scale, mixing improves.
+    """
+    b = x.mean()
+    x = x - b
+    alpha = alpha - beta * b          # center: preserves eta
+    s = x.std()
+    x = x / s
+    beta = beta * s                   # scale: preserves eta (alpha unchanged)
+    if x[anchor_idx] < 0:             # keep the anchor strictly positive
+        x, beta = -x, -beta
+    return x, beta, alpha
+
+
 def gibbs_ideal_point(
     Y_raw: np.ndarray,
     anchor_idx: int,
@@ -126,68 +186,13 @@ def gibbs_ideal_point(
 
     total = num_warmup + num_samples * thin
     for it in range(total):
-        # 1) latent utilities y* (only observed cells matter downstream via mask)
+        # one Gibbs sweep = four closed-form draws (each block is a function above)
         eta = x[:, None] * beta[None, :] - alpha[None, :]
-        ystar = _truncated_normal(eta, Y, rng)
-
-        # 2) ideal points x_i  (Gaussian regression of r = y* + alpha on beta)
-        r = ystar + alpha[None, :]                 # (n, m)
-        beta2 = beta ** 2                          # (m,)
-        prec_x = 1.0 + maskf @ beta2               # (n,)  prior precision 1 + sum beta^2
-        rhs_x = (maskf * r) @ beta                 # (n,)  sum_j beta_j r_ij
-        mean_x = rhs_x / prec_x
-        sd_x = 1.0 / np.sqrt(prec_x)
-        x = mean_x + sd_x * rng.standard_normal(n)
-        # anchor: redraw the reference MP from the positive-truncated conditional
-        x[anchor_idx] = _trunc_pos(mean_x[anchor_idx], sd_x[anchor_idx], rng)
-
-        # 3) vote params (beta_j, alpha_j): bivariate Gaussian regression
-        # Sufficient stats over observed MPs (masked sums)
-        Sxx = (x ** 2) @ maskf                      # (m,)
-        Sx = x @ maskf                              # (m,)
-        Sn = maskf.sum(axis=0)                      # (m,)
-        msy = maskf * ystar
-        Sxy = x @ msy                               # (m,) sum_i x_i y*_ij
-        Sy = msy.sum(axis=0)                        # (m,)
-
-        # Posterior precision matrix A_j = X*'X* + diag(pb, pa):
-        #   [[Sxx+pb, -Sx], [-Sx, Sn+pa]]
-        a11 = Sxx + pb
-        a12 = -Sx
-        a22 = Sn + pa
-        det = a11 * a22 - a12 * a12
-        # Covariance = A^{-1} = [[a22, -a12], [-a12, a11]] / det
-        c11 = a22 / det
-        c12 = -a12 / det
-        c22 = a11 / det
-        # Posterior mean = Cov @ [Sxy, -Sy]
-        bx, ay = Sxy, -Sy
-        mean_b = c11 * bx + c12 * ay
-        mean_a = c12 * bx + c22 * ay
-        # Sample bivariate normal via 2x2 Cholesky of covariance
-        L11 = np.sqrt(c11)
-        L21 = c12 / L11
-        L22 = np.sqrt(np.maximum(c22 - L21 ** 2, 1e-12))
-        z1 = rng.standard_normal(m)
-        z2 = rng.standard_normal(m)
-        beta = mean_b + L11 * z1
-        alpha = mean_a + L21 * z1 + L22 * z2
-
-        # 4) parameter expansion: pin x to mean 0 / SD 1 each sweep, absorbing the
-        # scale+location into (beta, alpha) so eta = beta*x - alpha is unchanged.
-        # Kills the weakly-identified scale/location random walk (Liu-Wu PX-DA;
-        # Imai-van Dyk for ideal points) -> chains agree on scale, mixing improves.
-        if standardize:
-            b = x.mean()
-            x = x - b
-            alpha = alpha - beta * b          # center: preserves eta
-            s = x.std()
-            x = x / s
-            beta = beta * s                   # scale: preserves eta (alpha unchanged)
-            # keep the anchor strictly positive (s>0 preserves sign; guard anyway)
-            if x[anchor_idx] < 0:
-                x = -x
-                beta = -beta
+        ystar = _truncated_normal(eta, Y, rng)                              # 1) latent utilities
+        x = update_ideal_points(ystar, beta, alpha, maskf, anchor_idx, rng)  # 2) ideal points
+        beta, alpha = update_vote_params(x, ystar, maskf, pb, pa, rng)       # 3) vote params
+        if standardize:                                                      # 4) parameter expansion
+            x, beta, alpha = standardize_scale(x, beta, alpha, anchor_idx)
 
         # --- store ---
         if it >= num_warmup and (it - num_warmup) % thin == 0:

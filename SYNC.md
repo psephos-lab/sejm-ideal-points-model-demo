@@ -12,7 +12,6 @@ single term. It is **not** the canonical codebase.
 
 | File          | Role                                            |
 |---------------|-------------------------------------------------|
-| `gibbs.py`    | 1-D Albert–Chib Gibbs sampler                   |
 | `gibbs_nd.py` | N-D Gibbs sampler + Procrustes alignment helpers|
 | `fetch_data.py` | Roll-call download + caching (api.sejm.gov.pl) |
 | `visualize.py`  | Plot helpers + club colour map                 |
@@ -20,6 +19,13 @@ single term. It is **not** the canonical codebase.
 
 ## What differs from the research repo (on purpose)
 
+- **`gibbs.py` (refactored).** The 1-D Albert–Chib sampler is the research code,
+  but its sweep — which is one inline block in the research repo — was split into
+  three named full-conditional functions (`update_ideal_points`,
+  `update_vote_params`, `standardize_scale`) so the hands-on write-up can quote
+  each step as a readable, self-contained snippet. Behaviour is **identical**
+  (same draws in the same RNG order; synthetic recovery correlation unchanged at
+  0.985).
 - **`anchor.py` (new).** The research repo kept `find_anchor_idx` inside
   `model.py`, which also carried an abandoned NUTS/numpyro path. That pulled in
   `jax` / `numpyro` for no reason here, so the single pure-NumPy helper was
